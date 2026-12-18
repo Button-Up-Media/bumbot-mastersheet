@@ -64,3 +64,10 @@ export async function getBoard({ force = false } = {}) {
   }
   return cached;
 }
+
+// The last computed snapshot as-is, or null — never triggers a recompute (and so
+// never touches ClickUp). Used to check that a note names a real reel.
+export async function peekBoard() {
+  const store = await getStore();
+  return (await store.get(KEY)) || null;
+}

@@ -30,6 +30,12 @@ const STATUS_ORDER = Object.fromEntries(STATUS_LEGEND.map((s, i) => [s.key, i]))
 // shared one the browser happens to be logged into.
 const CuPrefContext = createContext({ target: 'app', setTarget: () => {} });
 
+// Per-video notes (see src/lib/notes.js): { [taskId]: { text, author, updatedAt } },
+// a save(taskId, text, author) that resolves { ok, error }, and the visitor's
+// remembered name. Notes live in KV, never in ClickUp.
+const NOTE_MAX = 500;
+const NotesContext = createContext({ notes: {}, save: async () => ({ ok: false }), author: '', setAuthor: () => {} });
+
 function relativeTime(ms) {
   if (!ms) return '—';
   const diff = Date.now() - ms;
@@ -99,13 +105,157 @@ function Avatar({ v, size = 22 }) {
   return <AvatarBase src={v.editorAvatar} color={v.editorColor} initials={v.editorInitials} size={size} />;
 }
 
+function NoteIcon({ className = 'noteicon' }) {
+  return (
+    <svg className={className} viewBox="0 0 12 12" fill="none" aria-hidden="true">
+      <path
+        d="M2.5 2.5 H9.5 A1 1 0 0 1 10.5 3.5 V7.5 A1 1 0 0 1 9.5 8.5 H5.5 L3.5 10.2 V8.5 H2.5 A1 1 0 0 1 1.5 7.5 V3.5 A1 1 0 0 1 2.5 2.5 Z"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+// The note section inside an opened video card: shows the note (who left it,
+// when) with Edit, or an "Add a note" button; editing swaps in a small form.
+// ⌘/Ctrl+Enter saves, Esc cancels.
+function NoteBlock({ taskId, note }) {
+  const { save, author, setAuthor } = useContext(NotesContext);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState(null);
+  const inputRef = useRef(null);
+
+  useEffect(() => {
+    if (!editing || !inputRef.current) return;
+    const el = inputRef.current;
+    el.focus({ preventScroll: true });
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, [editing]);
+
+  const start = () => {
+    setDraft(note?.text || '');
+    setName(author || '');
+    setErr(null);
+    setEditing(true);
+  };
+  const cancel = () => {
+    setEditing(false);
+    setErr(null);
+  };
+  const commit = async (text) => {
+    if (busy) return;
+    setBusy(true);
+    setErr(null);
+    const who = name.trim();
+    setAuthor(who);
+    const r = await save(taskId, text, who);
+    setBusy(false);
+    if (r.ok) setEditing(false);
+    else setErr(r.error || 'Couldn’t save — try again.');
+  };
+  const onKey = (e) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      if (draft.trim() || note) commit(draft);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      cancel();
+    }
+  };
+
+  if (editing) {
+    const left = NOTE_MAX - draft.length;
+    return (
+      <div className="note note--edit" onKeyDown={onKey}>
+        <textarea
+          ref={inputRef}
+          className="note__input"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          maxLength={NOTE_MAX}
+          rows={3}
+          placeholder="Add a note for the team…"
+          aria-label="Note"
+        />
+        <div className="note__row">
+          <input
+            className="note__name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            maxLength={40}
+            placeholder="Your name"
+            aria-label="Your name"
+            autoComplete="name"
+          />
+          {left <= 80 && <span className={`note__count${left <= 0 ? ' note__count--max' : ''}`}>{left}</span>}
+        </div>
+        {err && (
+          <div className="note__err" role="alert">
+            {err}
+          </div>
+        )}
+        <div className="note__actions">
+          {note && (
+            <button type="button" className="nbtn nbtn--quiet" onClick={() => commit('')} disabled={busy}>
+              Remove
+            </button>
+          )}
+          <span className="note__spacer" />
+          <button type="button" className="nbtn" onClick={cancel} disabled={busy}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="nbtn nbtn--primary"
+            onClick={() => commit(draft)}
+            disabled={busy || (!draft.trim() && !note)}
+          >
+            {busy ? 'Saving…' : 'Save'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!note) {
+    return (
+      <button type="button" className="note__add" onClick={start}>
+        <NoteIcon />
+        Add a note
+      </button>
+    );
+  }
+
+  return (
+    <div className="note">
+      <p className="note__text">{note.text}</p>
+      <div className="note__foot">
+        <span className="note__meta" title={note.updatedAt ? new Date(note.updatedAt).toLocaleString() : ''}>
+          {note.author || 'Someone'} · {relativeTime(note.updatedAt)}
+        </span>
+        <button type="button" className="note__editbtn" onClick={start}>
+          Edit
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function VideoCard({ v }) {
   const [open, setOpen] = useState(false);
+  const { notes } = useContext(NotesContext);
+  const note = notes[v.taskId] || null;
   const isPosted = !!(v.delivered && v.postedMs);
   const dateMs = isPosted ? v.postedMs : v.dueMs;
   const dateLabel = dateMs ? dueDayLabel(dateMs) : null;
   const dateKind = isPosted ? 'Posted' : 'Due';
-  const hint = `${v.name} — ${v.statusLabel} — ${v.editorName}${dateLabel ? ` — ${isPosted ? 'posted' : 'due'} ${dateLabel}` : ''}`;
+  const hint = `${v.name} — ${v.statusLabel} — ${v.editorName}${dateLabel ? ` — ${isPosted ? 'posted' : 'due'} ${dateLabel}` : ''}${note ? `\nNote: ${note.text}` : ''}`;
   const first = (v.editorName || '').split(/\s+/)[0];
   const tone =
     v.statusKey === 'posted'
@@ -117,13 +267,26 @@ function VideoCard({ v }) {
           : '';
   const dimClass = v.dim && v.statusKey !== 'canceled' ? ' card--dim' : '';
   return (
-    <div className={`card${dimClass}${open ? ' card--open' : ''}${tone}`}>
-      <button type="button" className="card__row" title={hint} aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+    <div className={`card${dimClass}${open ? ' card--open' : ''}${note ? ' card--noted' : ''}${tone}`}>
+      <button
+        type="button"
+        className={`card__row${note && !open ? ' card__row--noted' : ''}`}
+        title={hint}
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+      >
         <span className="card__bar" style={{ background: v.color }} aria-hidden="true" />
         <Avatar v={v} size={20} />
         <span className="card__who">{first}</span>
         <span className="card__title">{v.name}</span>
         <Chevron />
+        {/* Closed card with a note: a 2-line preview on its own row under the title. */}
+        {note && !open && (
+          <span className="card__note">
+            <NoteIcon className="noteicon card__noteicon" />
+            <span className="card__notetext">{note.text}</span>
+          </span>
+        )}
       </button>
       {open && (
         <div className="card__detail">
@@ -148,6 +311,7 @@ function VideoCard({ v }) {
               <span className="kv__v">{dateLabel}</span>
             </div>
           )}
+          <NoteBlock taskId={v.taskId} note={note} />
           <div className="card__links">
             {v.replay && (
               <a className="clink" href={v.replay} target="_blank" rel="noreferrer noopener">
@@ -163,11 +327,13 @@ function VideoCard({ v }) {
 }
 
 function StatusSquare({ v }) {
+  const { notes } = useContext(NotesContext);
+  const note = notes[v.taskId];
   const isPosted = !!(v.delivered && v.postedMs);
   const dateMs = isPosted ? v.postedMs : v.dueMs;
   const dateLabel = dateMs ? dueDayLabel(dateMs) : null;
-  const title = `${v.name} — ${v.statusLabel} — ${v.editorName}${dateLabel ? ` — ${isPosted ? 'posted' : 'due'} ${dateLabel}` : ''}`;
-  const cls = `sq${v.dim && v.statusKey !== 'canceled' ? ' sq--dim' : ''}`;
+  const title = `${v.name} — ${v.statusLabel} — ${v.editorName}${dateLabel ? ` — ${isPosted ? 'posted' : 'due'} ${dateLabel}` : ''}${note ? ` — Note: ${note.text}` : ''}`;
+  const cls = `sq${v.dim && v.statusKey !== 'canceled' ? ' sq--dim' : ''}${note ? ' sq--noted' : ''}`;
   return <span className={cls} style={{ background: v.color }} title={title} aria-label={title} />;
 }
 
@@ -896,6 +1062,74 @@ export default function Board() {
   const inFlight = useRef(false);
   const anchored = useRef(false);
 
+  // Per-video notes. Polled with the board; a save is applied locally at once
+  // (optimistic) and a poll that lands mid-save never undoes it.
+  const [notes, setNotes] = useState({});
+  const [noteAuthor, setNoteAuthor] = useState('');
+  const pendingNotes = useRef(new Map()); // taskId -> note|null while a save is in flight
+  const applyNote = (map, taskId, note) => {
+    const next = { ...map };
+    if (note) next[taskId] = note;
+    else delete next[taskId];
+    return next;
+  };
+  const loadNotes = useCallback(async () => {
+    try {
+      const res = await fetch('/api/notes', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      let next = { ...(data.notes || {}) };
+      for (const [id, n] of pendingNotes.current) next = applyNote(next, id, n);
+      setNotes(next);
+    } catch {
+      /* notes are best-effort — the board works without them */
+    }
+  }, []);
+  const notesRef = useRef(notes);
+  notesRef.current = notes;
+  const saveNote = useCallback(async (taskId, text, author) => {
+    const prev = notesRef.current[taskId] || null;
+    const clean = String(text || '').trim();
+    const optimistic = clean ? { text: clean, author: author || '', updatedAt: Date.now() } : null;
+    pendingNotes.current.set(taskId, optimistic);
+    setNotes((m) => applyNote(m, taskId, optimistic));
+    try {
+      const res = await fetch('/api/notes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskId, text, author }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Couldn’t save — try again.');
+      pendingNotes.current.delete(taskId);
+      setNotes((m) => applyNote(m, taskId, data.note || null));
+      return { ok: true };
+    } catch (e) {
+      pendingNotes.current.delete(taskId);
+      setNotes((m) => applyNote(m, taskId, prev));
+      return { ok: false, error: e?.message };
+    }
+  }, []);
+  useEffect(() => {
+    try {
+      setNoteAuthor(localStorage.getItem('noteAuthor') || '');
+    } catch {
+      /* localStorage unavailable */
+    }
+  }, []);
+  const setAuthor = useCallback((name) => {
+    setNoteAuthor(name);
+    try {
+      localStorage.setItem('noteAuthor', name);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+  const notesCtx = useMemo(
+    () => ({ notes, save: saveNote, author: noteAuthor, setAuthor }),
+    [notes, saveNote, noteAuthor, setAuthor],
+  );
+
   const load = useCallback(async (force = false) => {
     if (inFlight.current) return;
     inFlight.current = true;
@@ -916,13 +1150,17 @@ export default function Board() {
 
   useEffect(() => {
     load(false);
-    const poll = setInterval(() => load(false), POLL_MS);
+    loadNotes();
+    const poll = setInterval(() => {
+      load(false);
+      loadNotes();
+    }, POLL_MS);
     const tick = setInterval(() => forceTick((n) => n + 1), 30 * 1000);
     return () => {
       clearInterval(poll);
       clearInterval(tick);
     };
-  }, [load]);
+  }, [load, loadNotes]);
 
   // On first load, drop the visitor at the current week.
   useEffect(() => {
@@ -1001,6 +1239,7 @@ export default function Board() {
 
   return (
     <CuPrefContext.Provider value={cuPref}>
+    <NotesContext.Provider value={notesCtx}>
     <main className="page">
       <header className="topbar">
         <div className="brand">
@@ -1150,6 +1389,7 @@ export default function Board() {
         </>
       )}
     </main>
+    </NotesContext.Provider>
     </CuPrefContext.Provider>
   );
 }
@@ -1188,6 +1428,10 @@ function Legends() {
           <span className="legend__item">
             <span className="crtag crtag--legend">CR</span>
             Client Review — client approves every video before it goes live
+          </span>
+          <span className="legend__item">
+            <NoteIcon className="noteicon noteicon--legend" />
+            Note — open any video to read or add one (anyone can)
           </span>
         </div>
       </div>
