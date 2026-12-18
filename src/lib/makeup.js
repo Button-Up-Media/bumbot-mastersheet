@@ -86,6 +86,10 @@ export function makeupPlan(videos, clients, currentWeek = currentWeekKey()) {
       }
     }
 
+    // A client flagged noMakeup (config) never carries debt: missed weeks still
+    // read as missed, but nothing is owed or rolled forward (e.g. our own brand).
+    if (c.noMakeup) owed.length = 0;
+
     // ---- 2. Spread the remaining debt forward onto valleys --------------
     // Cap = the client's normal weekly peak, read from the base quota over the
     // forward window (so a scheduled cadence change is respected).
